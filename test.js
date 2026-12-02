@@ -140,9 +140,6 @@ t('jpeg 优先于 webp', () => {
 });
 
 console.log('== 其他工具 ==');
-t('crc32 校验值 (123456789)', () => {
-  assert.strictEqual(srv.crc32(Buffer.from('123456789', 'ascii')), 0xcbf43926);
-});
 t('sanitizeName 清理非法字符', () => {
   const n = srv.sanitizeName('a/b\\c:d*e?f"g<h>i|j\tk 中文.mp4', 'fallback.mp4');
   assert.ok(!/[\\/:*?"<>|\t]/.test(n));

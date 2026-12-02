@@ -20,7 +20,6 @@
 const http = require('node:http');
 const https = require('node:https');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { URL } = require('node:url');
@@ -659,84 +658,8 @@ function getParse(token) {
 }
 
 // ---------------------------------------------------------------------------
-// ZIP 打包（STORE 模式，无压缩，内存友好：先落盘再组包）
+// 文件名与下载响应头
 // ---------------------------------------------------------------------------
-const CRC_TABLE = (() => {
-  const t = new Int32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    t[n] = c;
-  }
-  return t;
-})();
-
-function crc32(buf, prev = 0) {
-  let c = ~prev >>> 0;
-  for (let i = 0; i < buf.length; i++) c = (c >>> 8) ^ CRC_TABLE[(c ^ buf[i]) & 0xff];
-  return (~c) >>> 0;
-}
-
-function writeU32(buf, off, v) {
-  buf[off] = v & 0xff;
-  buf[off + 1] = (v >>> 8) & 0xff;
-  buf[off + 2] = (v >>> 16) & 0xff;
-  buf[off + 3] = (v >>> 24) & 0xff;
-}
-
-const DOS_DATE = ((2024 - 1980) << 9) | (1 << 5) | 1; // 2024-01-01
-const DOS_TIME = 0;
-
-/** 下载单个文件到临时路径，返回 { file, size, crc, name } */
-async function spoolFile(item, itemIndex, tmpDir) {
-  const url = item.urls[0];
-  const ext = item.kind === 'image' ? urlExt(url) : 'mp4';
-  const safeName = sanitizeName(item.file || `${itemIndex + 1}.${ext}`, `${itemIndex + 1}.${ext}`);
-  const tmpFile = path.join(tmpDir, `dl_${itemIndex}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
-
-  const { res, status } = await openStream(url, {
-    headers: {
-      ...baseHeaders(),
-      Range: 'bytes=0-', // 允许断点续传语义
-      Accept: '*/*',
-    },
-    timeout: 120000,
-  });
-  if (status !== 200 && status !== 206) {
-    res.destroy();
-    const e = new Error(`下载失败(HTTP ${status})：${safeName}`);
-    e.code = 'DL_FAIL';
-    throw e;
-  }
-
-  const ws = fs.createWriteStream(tmpFile);
-  let crc = 0;
-  let size = 0;
-  const MAX_FILE = 200 * 1024 * 1024;
-
-  await new Promise((resolvePromise, rejectPromise) => {
-    res.on('data', (chunk) => {
-      size += chunk.length;
-      if (size > MAX_FILE) {
-        res.destroy();
-        ws.destroy();
-        rejectPromise(new Error(`文件过大(超过 200MB)：${safeName}`));
-        return;
-      }
-      crc = crc32(chunk, crc);
-    });
-    res.on('error', rejectPromise);
-    ws.on('error', rejectPromise);
-    ws.on('close', () => {
-      if (!ws.destroyed || size <= MAX_FILE) {
-        resolvePromise();
-      }
-    });
-    res.pipe(ws);
-  });
-
-  return { file: tmpFile, size, crc: crc >>> 0, name: safeName };
-}
 
 function sanitizeName(name, fallback) {
   let n = String(name)
@@ -748,124 +671,6 @@ function sanitizeName(name, fallback) {
   // 保证有扩展名
   if (!/\.[a-z0-9]{2,5}$/i.test(n)) n += fallback.replace(/^.*?\./, '.');
   return n;
-}
-
-/** 逐文件生成 STORE zip 到输出流。 */
-async function buildZip(items, outRes, zipBaseName) {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dyzip-'));
-  const spooled = [];
-  try {
-    // 1) 下载到临时文件（并发 3）
-    let cursor = 0;
-    async function worker() {
-      while (cursor < items.length) {
-        const idx = cursor++;
-        try {
-          spooled.push(await spoolFile(items[idx], idx, tmpDir));
-        } catch (e) {
-          spooled.push({ error: e.message || '下载失败' });
-        }
-      }
-    }
-    await Promise.all([worker(), worker(), worker()]);
-
-    const files = spooled.filter((s) => s.file);
-    if (!files.length) {
-      outRes.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-      outRes.end(JSON.stringify({ ok: false, error: '所有文件下载失败，无法打包' }));
-      return;
-    }
-
-    outRes.writeHead(200, {
-      'Content-Type': 'application/zip',
-      'Content-Disposition': disposition(zipBaseName + '.zip'),
-      'Cache-Control': 'no-store',
-    });
-
-    const nameBuf = (name) => Buffer.from(String(name), 'utf8');
-    const entries = [];
-    let offset = 0;
-
-    const header = Buffer.alloc(30);
-    const central = Buffer.alloc(46);
-
-    // 写本地文件头 + 数据
-    for (const f of files) {
-      const nb = nameBuf(f.name);
-      const fileName = `douyin/${f.name}`; // 包内路径
-      const fnb = nameBuf(fileName);
-
-      header.fill(0);
-      header.writeUInt32LE(0x04034b50, 0);
-      header.writeUInt16LE(20, 4); // version needed
-      header.writeUInt16LE(0x0800, 6); // UTF-8 flag
-      header.writeUInt16LE(0, 8); // method: store
-      header.writeUInt16LE(DOS_TIME, 10);
-      header.writeUInt16LE(DOS_DATE, 12);
-      header.writeUInt32LE(f.crc, 14);
-      header.writeUInt32LE(f.size, 18);
-      header.writeUInt32LE(f.size, 22);
-      header.writeUInt16LE(fnb.length, 26);
-      header.writeUInt16LE(0, 28);
-
-      outRes.write(header);
-      outRes.write(fnb);
-      await new Promise((res2, rej2) => {
-        const rs = fs.createReadStream(f.file);
-        rs.on('error', rej2);
-        rs.pipe(outRes, { end: false });
-        rs.on('end', res2);
-      });
-
-      entries.push({ fileName, fnb, crc: f.crc, size: f.size, offset });
-      offset += header.length + fnb.length + f.size;
-    }
-
-    // 中央目录
-    const centralStart = offset;
-    for (const e of entries) {
-      central.fill(0);
-      central.writeUInt32LE(0x02014b50, 0);
-      central.writeUInt16LE(20, 4);
-      central.writeUInt16LE(20, 6);
-      central.writeUInt16LE(0x0800, 8);
-      central.writeUInt16LE(0, 10);
-      central.writeUInt16LE(DOS_TIME, 12);
-      central.writeUInt16LE(DOS_DATE, 14);
-      central.writeUInt32LE(e.crc, 16);
-      central.writeUInt32LE(e.size, 20);
-      central.writeUInt32LE(e.size, 24);
-      central.writeUInt16LE(e.fnb.length, 28);
-      central.writeUInt16LE(0, 30);
-      central.writeUInt16LE(0, 32);
-      central.writeUInt16LE(0, 34);
-      central.writeUInt16LE(0, 36);
-      central.writeUInt32LE(0, 38);
-      central.writeUInt32LE(e.offset, 42);
-      outRes.write(central);
-      outRes.write(e.fnb);
-    }
-    const centralSize = entries.reduce((a, e) => a + central.length + e.fnb.length, 0);
-    const centralEnd = centralStart + centralSize;
-
-    const eocd = Buffer.alloc(22);
-    eocd.writeUInt32LE(0x06054b50, 0);
-    eocd.writeUInt16LE(0, 4);
-    eocd.writeUInt16LE(0, 6);
-    eocd.writeUInt16LE(entries.length, 8);
-    eocd.writeUInt16LE(entries.length, 10);
-    eocd.writeUInt32LE(centralSize, 12);
-    eocd.writeUInt32LE(centralStart, 16);
-    eocd.writeUInt16LE(0, 20);
-    outRes.end(eocd);
-
-    const failed = spooled.filter((s) => s.error).length;
-    console.log(
-      `[zip] ${zipBaseName} -> ${files.length} 个文件打包完成` + (failed ? `，${failed} 个失败` : '')
-    );
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
 }
 
 function disposition(name) {
@@ -1006,30 +811,6 @@ const server = http.createServer(async (req, res) => {
       remoteRes.pipe(res);
       return;
 
-      // ---------------- ZIP 打包 ----------------
-    } else if (p === '/api/zip' && req.method === 'POST') {
-      const raw = await readBody(req);
-      let body;
-      try {
-        body = JSON.parse(raw.toString('utf8') || '{}');
-      } catch {
-        return sendJson(res, 400, { ok: false, error: '请求体不是合法 JSON' });
-      }
-      const token = body.t;
-      const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter((n) => Number.isFinite(n)) : [];
-      const result = token && getParse(token);
-      if (!result) return sendJson(res, 410, { ok: false, error: '解析结果已过期，请重新解析' });
-      if (!ids.length) return sendJson(res, 400, { ok: false, error: '没有可打包的资源' });
-
-      const items = ids.map((i) => result.items[i]).filter(Boolean);
-      if (!items.length) return sendJson(res, 400, { ok: false, error: '没有可打包的资源' });
-
-      const zipBase = `douyin_${result.awemeId || 'download'}`;
-      // 响应头由 buildZip 在确认至少一个文件下载成功后写入，
-      // 避免“先 200 后失败改发 502”导致 ERR_HTTP_HEADERS_SENT
-      await buildZip(items, res, zipBase);
-      return;
-
       // ---------------- 静态页面 ----------------
     } else if (req.method === 'GET' || req.method === 'HEAD') {
       let filePath = p === '/' ? '/index.html' : p;
@@ -1089,7 +870,6 @@ module.exports = {
   urlExt,
   parseAweme,
   sanitizeName,
-  crc32,
   hostAllowed,
   parseCache,
 };

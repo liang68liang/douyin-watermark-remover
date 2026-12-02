@@ -9,7 +9,7 @@ const els = {
   input: $('share-input'),
   btnParse: $('btn-parse'),
   btnPaste: $('btn-paste'),
-  btnZip: $('btn-zip'),
+  btnDownloadAll: $('btn-download-all'),
   hint: $('parse-hint'),
   loading: $('loading'),
   loadingText: $('loading-text'),
@@ -116,7 +116,7 @@ async function doParse() {
 
 function setBusy(busy) {
   els.btnParse.disabled = busy;
-  els.btnZip.disabled = busy;
+  els.btnDownloadAll.disabled = busy;
   els.btnPaste.disabled = busy;
 }
 
@@ -135,6 +135,8 @@ function renderResult(data) {
   els.type.textContent = label;
   els.type.className = 'type-badge' + (isImages ? ' images' : '');
   els.avatar.textContent = data.author ? data.author.slice(0, 1) : '👤';
+  // 「下载全部」只对图文有意义：视频已有更醒目的下载按钮
+  els.btnDownloadAll.classList.toggle('hidden', !isImages);
 
   const body = document.createElement('div');
   if (isImages) {
@@ -210,42 +212,43 @@ function mediaUrl(item, download) {
   return `/api/media?t=${encodeURIComponent(state.token)}&i=${encodeURIComponent(item.i)}&dl=${download ? 1 : 0}`;
 }
 
-/* ---------------- 打包下载 ZIP ---------------- */
+/* ---------------- 下载全部（逐个下载，不打包） ---------------- */
 
-async function downloadZip() {
+// 相邻两次下载的间隔(ms)：太密集会被浏览器当作批量弹窗拦截
+const DOWNLOAD_GAP = 400;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function downloadAll() {
   if (!state.token || !state.result) return;
-  const ids = state.result.items.map((it) => it.i);
+  const items = state.result.items || [];
+  if (!items.length) return;
+
   setBusy(true);
-  const old = els.btnZip.textContent;
-  els.btnZip.textContent = '⏳ 正在打包下载…';
+  const oldText = els.btnDownloadAll.textContent;
   try {
-    const res = await fetch('/api/zip', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ t: state.token, ids }),
-    });
-    if (!res.ok) {
-      let msg = `打包失败(HTTP ${res.status})`;
-      try {
-        const j = await res.json();
-        if (j && j.error) msg = j.error;
-      } catch { /* ignore */ }
-      throw new Error(msg);
+    for (let k = 0; k < items.length; k++) {
+      const item = items[k];
+      if (items.length > 1) {
+        els.btnDownloadAll.textContent = `⏳ 下载中 ${k + 1}/${items.length}`;
+      }
+      const a = document.createElement('a');
+      a.href = mediaUrl(item, true);
+      a.download = item.file || `douyin_${k + 1}.jpg`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      if (k < items.length - 1) await sleep(DOWNLOAD_GAP);
     }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `douyin_${state.result.aweme_id || 'download'}.zip`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-    toast('打包完成，开始下载 ZIP');
+    toast(
+      items.length > 1
+        ? `已触发 ${items.length} 个下载，若浏览器询问请选择“允许”`
+        : '已开始下载'
+    );
   } catch (e) {
-    toast(e.message || '打包失败', true);
+    toast(e.message || '下载失败', true);
   } finally {
-    els.btnZip.textContent = old;
+    els.btnDownloadAll.textContent = oldText;
     setBusy(false);
   }
 }
@@ -271,7 +274,7 @@ async function pasteClipboard() {
 /* ---------------- 事件绑定 ---------------- */
 els.btnParse.addEventListener('click', doParse);
 els.btnPaste.addEventListener('click', pasteClipboard);
-els.btnZip.addEventListener('click', downloadZip);
+els.btnDownloadAll.addEventListener('click', downloadAll);
 
 els.input.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') doParse();
